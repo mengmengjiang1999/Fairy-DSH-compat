@@ -30,10 +30,13 @@ import base64
 import json
 import mimetypes
 import os
+import socket
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,6 +82,41 @@ def ref_audio_bytes() -> bytes:
     return REF_CACHE["bytes"]
 
 
+MOSS_BRIDGE = HOME / "moss_bridge.py"  # tools/moss-tts-server/server.py 的副本
+MOSS_REPO = os.environ.get("MOSS_REPO") or str(HOME / "MOSS-TTS-Nano")
+_moss_proc = None
+
+
+def moss_up(timeout: float = 2.0) -> bool:
+    try:
+        host = urllib.parse.urlparse(MOSS_BASE).hostname or "127.0.0.1"
+        port = urllib.parse.urlparse(MOSS_BASE).port or 80
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_moss() -> None:
+    """MOSS 桥接服务不在就自动拉起（与适配层同生命周期）。"""
+    global _moss_proc
+    if moss_up() or not MOSS_BRIDGE.is_file():
+        return
+    env = {**os.environ, "MOSS_REPO": MOSS_REPO}
+    log(f"启动 MOSS 桥接服务: {MOSS_BRIDGE}")
+    _moss_proc = subprocess.Popen(
+        [sys.executable, str(MOSS_BRIDGE), "--port", str(urllib.parse.urlparse(MOSS_BASE).port or 18083)],
+        cwd=str(HOME), env=env,
+        stdout=open(HOME / "moss.log", "a"), stderr=subprocess.STDOUT,
+    )
+    for _ in range(30):
+        if moss_up():
+            log("MOSS 桥接服务已就绪")
+            return
+        time.sleep(1)
+    log("[警告] MOSS 桥接服务 30 秒内未就绪")
+
+
 def wav_seconds(data: bytes) -> float:
     """从 wav 字节里读时长，读不出就按 32kHz/16bit 估算。"""
     try:
@@ -100,6 +138,7 @@ def wav_seconds(data: bytes) -> float:
 
 def moss_generate(text: str) -> bytes:
     """调 MOSS-TTS-Nano，返回 wav 字节。"""
+    ensure_moss()
     boundary = "----FairyBoundary" + uuid.uuid4().hex
     audio = ref_audio_bytes()
     parts = []
@@ -207,6 +246,10 @@ def main() -> None:
         ref_audio_bytes()
     except FileNotFoundError as cause:
         log(f"[警告] {cause}（仍会启动，合成时再报错）")
+    try:
+        ensure_moss()
+    except Exception as cause:
+        log(f"[警告] 自动启动 MOSS 失败: {cause!r}（合成时会再试）")
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     log(f"fairy_server(MOSS 适配层) 就绪: http://{args.host}:{args.port} -> {MOSS_BASE}")
